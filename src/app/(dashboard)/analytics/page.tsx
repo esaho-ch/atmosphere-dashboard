@@ -37,6 +37,18 @@ function classifyClientGroup(contactName: string): string {
   return "Nelson (autres clients)";
 }
 
+// Bexio passe la commande à « Terminé » (6) dès qu'une facture est créée, et à « Annulé » (21) si elle est abandonnée.
+// En suspens (5) et Partiel (15) : aucune facture émise.
+const WIP_ORDER_STATUSES = new Set([5, 15]);
+
+function orderStatusLabel(statusId: number): string {
+  if (statusId === 5) return "En suspens";
+  if (statusId === 15) return "Partiel";
+  if (statusId === 6) return "Terminé";
+  if (statusId === 21) return "Annulé";
+  return `Statut ${statusId}`;
+}
+
 function shiftYear(ym: string, delta: number) {
   return `${parseInt(ym.substring(0, 4)) + delta}${ym.substring(4)}`;
 }
@@ -44,6 +56,12 @@ function shiftYear(ym: string, delta: number) {
 function formatMonth(ym: string) {
   const [y, m] = ym.split("-");
   return `${m}.${y}`;
+}
+
+function formatDate(iso: string) {
+  if (!iso || iso.length < 10) return "";
+  const [y, m, d] = iso.split("-");
+  return `${d}.${m}.${y}`;
 }
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -118,6 +136,24 @@ async function buildAnalytics(from: string, to: string) {
     .slice(0, 15)
     .map((c) => ({ ...c, pct: totalOrdersHT > 0 ? c.total / totalOrdersHT : 0 }));
 
+  const wipOrders = enrichedOrders
+    .filter((o) => WIP_ORDER_STATUSES.has(o.kb_item_status_id))
+    .map((o) => ({
+      id: o.id,
+      documentNr: o.document_nr,
+      title: o.title,
+      contactName: o.contact_name,
+      clientGroup: classifyClientGroup(o.contact_name),
+      date: o.is_valid_from,
+      status: orderStatusLabel(o.kb_item_status_id),
+      totalHT: o.totalHT,
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date) || b.totalHT - a.totalHT);
+  const wipHT = wipOrders.reduce((s, o) => s + o.totalHT, 0);
+  const wipPending = wipOrders.filter((o) => o.status === "En suspens");
+  const wipPartial = wipOrders.filter((o) => o.status === "Partiel");
+  const sumWip = (rows: { totalHT: number }[]) => rows.reduce((s, o) => s + o.totalHT, 0);
+
   // Comparison with the same months one year earlier
   const sumNet = (xs: { total_net: string }[]) => xs.reduce((s, x) => s + (parseFloat(x.total_net) || 0), 0);
   const paidNet = (xs: BexioInvoice[]) => sumNet(xs.filter((i) => getInvoicePaymentStatus(i) === "Payée"));
@@ -158,6 +194,13 @@ async function buildAnalytics(from: string, to: string) {
     clientGroupsSorted,
     topClients,
     ecartOrdresFactures: totalOrdersHT - totalInvoicesHT,
+    wipOrders,
+    wipHT,
+    wipCount: wipOrders.length,
+    wipPendingHT: sumWip(wipPending),
+    wipPendingCount: wipPending.length,
+    wipPartialHT: sumWip(wipPartial),
+    wipPartialCount: wipPartial.length,
     comparison: {
       prevLabel: `${formatMonth(prevFrom)} – ${formatMonth(prevTo)}`,
       curLabel: `${formatMonth(from)} – ${formatMonth(to)}`,
@@ -271,9 +314,10 @@ export default async function AnalyticsPage({
             {/* 1. Vue d'ensemble */}
             <section>
               <SectionTitle num="1" title={`Vue d'ensemble — ${periodLabel}`} />
-              <div className="grid grid-cols-4 gap-3 mb-3">
+              <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3 mb-3">
                 <StatCard label="Total ordres" value={CHF(data.totalOrdersHT)} sub={`${data.orderCount} documents`} />
                 <StatCard label="Total factures" value={CHF(data.totalInvoicesHT)} sub={`${data.invoiceCount} documents`} />
+                <StatCard label="Travaux en cours" value={CHF(data.wipHT)} sub={`${data.wipCount} commandes sans facture`} accent="amber" />
                 <StatCard label="Montant encaissé" value={CHF(data.paidHT)} sub={`${((data.totalInvoicesHT > 0 ? (data.paidHT / data.totalInvoicesHT) * 100 : 0)).toFixed(1)}% du facturé`} accent="emerald" />
                 <StatCard label="Solde non encaissé" value={CHF(data.unpaidHT)} sub="En suspens + partiel" accent={data.unpaidHT > 50000 ? "red" : "slate"} />
               </div>
@@ -312,9 +356,66 @@ export default async function AnalyticsPage({
               </div>
             </section>
 
-            {/* 2. Groupes clients */}
+            {/* 2. Travaux en cours */}
             <section>
-              <SectionTitle num="2" title={`Répartition par groupe client — ${periodLabel}`} />
+              <SectionTitle
+                num="2"
+                title={`Travaux en cours — ${periodLabel}`}
+                sub="Commandes de la période sans facture émise (statut Bexio En suspens ou Partiel). Les plus anciennes en premier."
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
+                <StatCard label="Total en cours" value={CHF(data.wipHT)} sub={`${data.wipCount} commandes`} accent="amber" />
+                <StatCard label="En suspens" value={CHF(data.wipPendingHT)} sub={`${data.wipPendingCount} commandes`} />
+                <StatCard label="Partiel" value={CHF(data.wipPartialHT)} sub={`${data.wipPartialCount} commandes`} />
+              </div>
+              <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto shadow-sm">
+                <table className="w-full text-sm">
+                  <thead className="border-b border-slate-100 text-xs text-slate-400 uppercase tracking-wide">
+                    <tr>
+                      <th className="text-left px-5 py-3 font-semibold">Date</th>
+                      <th className="text-left px-5 py-3 font-semibold">Commande</th>
+                      <th className="text-left px-5 py-3 font-semibold">Client</th>
+                      <th className="text-left px-5 py-3 font-semibold">Groupe</th>
+                      <th className="text-left px-5 py-3 font-semibold">Titre</th>
+                      <th className="text-left px-5 py-3 font-semibold">Statut</th>
+                      <th className="text-right px-5 py-3 font-semibold">Montant HT</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.wipOrders.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="px-5 py-6 text-center text-slate-400">
+                          Aucune commande sans facture sur cette période
+                        </td>
+                      </tr>
+                    )}
+                    {data.wipOrders.map((o) => (
+                      <tr key={o.id} className="border-b border-slate-50 last:border-0">
+                        <td className="px-5 py-3 text-slate-500 tabular-nums whitespace-nowrap">{formatDate(o.date)}</td>
+                        <td className="px-5 py-3 font-mono text-xs text-slate-700 whitespace-nowrap">{o.documentNr}</td>
+                        <td className="px-5 py-3 font-medium text-slate-900">{o.contactName || "Inconnu"}</td>
+                        <td className="px-5 py-3 text-slate-600">{o.clientGroup}</td>
+                        <td className="px-5 py-3 text-slate-500">{o.title || "—"}</td>
+                        <td className="px-5 py-3"><StatusPill status={o.status} /></td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(o.totalHT)}</td>
+                      </tr>
+                    ))}
+                    {data.wipOrders.length > 0 && (
+                      <tr className="bg-slate-50 border-t border-slate-200">
+                        <td className="px-5 py-3 text-slate-500 font-semibold text-xs uppercase tracking-wide" colSpan={6}>
+                          Total travaux en cours
+                        </td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(data.wipHT)}</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* 3. Groupes clients */}
+            <section>
+              <SectionTitle num="3" title={`Répartition par groupe client — ${periodLabel}`} />
               <div className="grid grid-cols-5 gap-4">
                 <div className="col-span-3 bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
                   <table className="w-full text-sm">
@@ -362,7 +463,7 @@ export default async function AnalyticsPage({
 
             {/* Meilleurs clients */}
             <section>
-              <SectionTitle num="3" title={`Meilleurs clients — ${periodLabel}`} sub="Classés par chiffre d'affaires (ordres HT)" />
+              <SectionTitle num="4" title={`Meilleurs clients — ${periodLabel}`} sub="Classés par chiffre d'affaires (ordres HT)" />
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
                 <table className="w-full text-sm">
                   <thead className="border-b border-slate-100 text-xs text-slate-400 uppercase tracking-wide">
@@ -392,10 +493,10 @@ export default async function AnalyticsPage({
               </div>
             </section>
 
-            {/* 4. Comparaison */}
+            {/* 5. Comparaison */}
             <section>
               <SectionTitle
-                num="4"
+                num="5"
                 title={`Comparaison : ${data.comparison.prevLabel} vs ${data.comparison.curLabel}`}
                 sub="Même période, un an plus tôt"
               />
@@ -498,13 +599,25 @@ function SectionTitle({ num, title, sub }: { num: string; title: string; sub?: s
   );
 }
 
+function StatusPill({ status }: { status: string }) {
+  const styles = status === "Partiel"
+    ? "bg-sky-100 text-sky-800"
+    : "bg-amber-100 text-amber-800";
+  return (
+    <span className={`text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap ${styles}`}>
+      {status}
+    </span>
+  );
+}
+
 function StatCard({ label, value, sub, accent = "slate" }: {
-  label: string; value: string; sub: string; accent?: "slate" | "emerald" | "red";
+  label: string; value: string; sub: string; accent?: "slate" | "emerald" | "red" | "amber";
 }) {
   const styles = {
     slate:   "bg-white border-slate-200 text-slate-900",
     emerald: "bg-emerald-50 border-emerald-200 text-emerald-800",
     red:     "bg-red-50 border-red-200 text-red-800",
+    amber:   "bg-amber-50 border-amber-200 text-amber-900",
   };
   return (
     <div className={`rounded-xl border p-5 shadow-sm ${styles[accent]}`}>
