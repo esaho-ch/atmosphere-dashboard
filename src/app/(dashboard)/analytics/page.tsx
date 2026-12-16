@@ -1,4 +1,4 @@
-import { fetchOrders, fetchInvoices, fetchContact, BexioOrder, BexioInvoice } from "@/lib/bexio";
+import { fetchOrders, fetchInvoices, fetchContact, fetchOrderOpenRatio, BexioOrder, BexioInvoice } from "@/lib/bexio";
 import PaymentDonut from "@/components/charts/PaymentDonut";
 import ClientGroupsBar from "@/components/charts/ClientGroupsBar";
 import ComparisonBar from "@/components/charts/ComparisonBar";
@@ -37,10 +37,8 @@ function classifyClientGroup(contactName: string): string {
   return "Nelson (autres clients)";
 }
 
-// Bexio passe la commande à « Terminé » (6) dès qu'une facture est créée, et à « Annulé » (21) si elle est abandonnée.
-// En suspens (5) et Partiel (15) : aucune facture émise.
-const WIP_ORDER_STATUSES = new Set([5, 15]);
-
+// En suspens (5) : aucune facture. Partiel (15) : des factures existent, sans couvrir forcément 100 % de la commande.
+// Terminé (6) et Annulé (21) ne sont pas des travaux en cours.
 function orderStatusLabel(statusId: number): string {
   if (statusId === 5) return "En suspens";
   if (statusId === 15) return "Partiel";
@@ -136,23 +134,36 @@ async function buildAnalytics(from: string, to: string) {
     .slice(0, 15)
     .map((c) => ({ ...c, pct: totalOrdersHT > 0 ? c.total / totalOrdersHT : 0 }));
 
-  const wipOrders = enrichedOrders
-    .filter((o) => WIP_ORDER_STATUSES.has(o.kb_item_status_id))
-    .map((o) => ({
-      id: o.id,
-      documentNr: o.document_nr,
-      title: o.title,
-      contactName: o.contact_name,
-      clientGroup: classifyClientGroup(o.contact_name),
-      date: o.is_valid_from,
-      status: orderStatusLabel(o.kb_item_status_id),
-      totalHT: o.totalHT,
-    }))
-    .sort((a, b) => a.date.localeCompare(b.date) || b.totalHT - a.totalHT);
-  const wipHT = wipOrders.reduce((s, o) => s + o.totalHT, 0);
+  const partialOrders = enrichedOrders.filter((o) => o.kb_item_status_id === 15);
+  const openRatioByOrder = new Map<number, number | null>();
+  await mapPool(partialOrders, 6, async (order) => {
+    openRatioByOrder.set(order.id, await fetchOrderOpenRatio(order.id));
+  });
+
+  const wipOrders = enrichedOrders.flatMap((order) => {
+    const pending = order.kb_item_status_id === 5;
+    const partial = order.kb_item_status_id === 15;
+    if (!pending && !partial) return [];
+    const openShare = pending ? 1 : (openRatioByOrder.get(order.id) ?? 0);
+    const remainingHT = order.totalHT * openShare;
+    if (remainingHT < 1) return [];
+    return [{
+      id: order.id,
+      documentNr: order.document_nr,
+      title: order.title,
+      contactName: order.contact_name,
+      clientGroup: classifyClientGroup(order.contact_name),
+      date: order.is_valid_from,
+      status: orderStatusLabel(order.kb_item_status_id),
+      totalHT: order.totalHT,
+      invoicedHT: order.totalHT - remainingHT,
+      remainingHT,
+    }];
+  }).sort((a, b) => a.date.localeCompare(b.date) || b.remainingHT - a.remainingHT);
+  const wipHT = wipOrders.reduce((s, o) => s + o.remainingHT, 0);
   const wipPending = wipOrders.filter((o) => o.status === "En suspens");
   const wipPartial = wipOrders.filter((o) => o.status === "Partiel");
-  const sumWip = (rows: { totalHT: number }[]) => rows.reduce((s, o) => s + o.totalHT, 0);
+  const sumRemaining = (rows: { remainingHT: number }[]) => rows.reduce((s, o) => s + o.remainingHT, 0);
 
   // Comparison with the same months one year earlier
   const sumNet = (xs: { total_net: string }[]) => xs.reduce((s, x) => s + (parseFloat(x.total_net) || 0), 0);
@@ -197,9 +208,9 @@ async function buildAnalytics(from: string, to: string) {
     wipOrders,
     wipHT,
     wipCount: wipOrders.length,
-    wipPendingHT: sumWip(wipPending),
+    wipPendingHT: sumRemaining(wipPending),
     wipPendingCount: wipPending.length,
-    wipPartialHT: sumWip(wipPartial),
+    wipPartialHT: sumRemaining(wipPartial),
     wipPartialCount: wipPartial.length,
     comparison: {
       prevLabel: `${formatMonth(prevFrom)} – ${formatMonth(prevTo)}`,
@@ -217,6 +228,17 @@ async function buildAnalytics(from: string, to: string) {
       curClientGroups,
     },
   };
+}
+
+async function mapPool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>) {
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const index = next++;
+      await fn(items[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
 }
 
 function DeltaBadge({ prev, cur }: { prev: number; cur: number }) {
@@ -317,7 +339,7 @@ export default async function AnalyticsPage({
               <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3 mb-3">
                 <StatCard label="Total ordres" value={CHF(data.totalOrdersHT)} sub={`${data.orderCount} documents`} />
                 <StatCard label="Total factures" value={CHF(data.totalInvoicesHT)} sub={`${data.invoiceCount} documents`} />
-                <StatCard label="Travaux en cours" value={CHF(data.wipHT)} sub={`${data.wipCount} commandes sans facture`} accent="amber" />
+                <StatCard label="Travaux en cours" value={CHF(data.wipHT)} sub={`${data.wipCount} commandes, solde non facturé`} accent="amber" />
                 <StatCard label="Montant encaissé" value={CHF(data.paidHT)} sub={`${((data.totalInvoicesHT > 0 ? (data.paidHT / data.totalInvoicesHT) * 100 : 0)).toFixed(1)}% du facturé`} accent="emerald" />
                 <StatCard label="Solde non encaissé" value={CHF(data.unpaidHT)} sub="En suspens + partiel" accent={data.unpaidHT > 50000 ? "red" : "slate"} />
               </div>
@@ -361,12 +383,12 @@ export default async function AnalyticsPage({
               <SectionTitle
                 num="2"
                 title={`Travaux en cours — ${periodLabel}`}
-                sub="Commandes de la période sans facture émise (statut Bexio En suspens ou Partiel). Les plus anciennes en premier."
+                sub="En suspens : aucune facture, montant entier. Partiel : des factures existent déjà ; seul le solde encore ouvert est compté. Une commande partielle facturée à 100 % n'apparaît pas."
               />
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
                 <StatCard label="Total en cours" value={CHF(data.wipHT)} sub={`${data.wipCount} commandes`} accent="amber" />
-                <StatCard label="En suspens" value={CHF(data.wipPendingHT)} sub={`${data.wipPendingCount} commandes`} />
-                <StatCard label="Partiel" value={CHF(data.wipPartialHT)} sub={`${data.wipPartialCount} commandes`} />
+                <StatCard label="Sans facture" value={CHF(data.wipPendingHT)} sub={`${data.wipPendingCount} commandes en suspens`} />
+                <StatCard label="Solde partiel" value={CHF(data.wipPartialHT)} sub={`${data.wipPartialCount} commandes déjà facturées en partie`} />
               </div>
               <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto shadow-sm">
                 <table className="w-full text-sm">
@@ -378,14 +400,16 @@ export default async function AnalyticsPage({
                       <th className="text-left px-5 py-3 font-semibold">Groupe</th>
                       <th className="text-left px-5 py-3 font-semibold">Titre</th>
                       <th className="text-left px-5 py-3 font-semibold">Statut</th>
-                      <th className="text-right px-5 py-3 font-semibold">Montant HT</th>
+                      <th className="text-right px-5 py-3 font-semibold">Commande HT</th>
+                      <th className="text-right px-5 py-3 font-semibold">Déjà facturé</th>
+                      <th className="text-right px-5 py-3 font-semibold">Reste à facturer</th>
                     </tr>
                   </thead>
                   <tbody>
                     {data.wipOrders.length === 0 && (
                       <tr>
-                        <td colSpan={7} className="px-5 py-6 text-center text-slate-400">
-                          Aucune commande sans facture sur cette période
+                        <td colSpan={9} className="px-5 py-6 text-center text-slate-400">
+                          Aucun solde non facturé sur cette période
                         </td>
                       </tr>
                     )}
@@ -397,12 +421,14 @@ export default async function AnalyticsPage({
                         <td className="px-5 py-3 text-slate-600">{o.clientGroup}</td>
                         <td className="px-5 py-3 text-slate-500">{o.title || "—"}</td>
                         <td className="px-5 py-3"><StatusPill status={o.status} /></td>
-                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(o.totalHT)}</td>
+                        <td className="px-5 py-3 text-right text-slate-500 tabular-nums">{CHF(o.totalHT)}</td>
+                        <td className="px-5 py-3 text-right text-slate-500 tabular-nums">{CHF(o.invoicedHT)}</td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(o.remainingHT)}</td>
                       </tr>
                     ))}
                     {data.wipOrders.length > 0 && (
                       <tr className="bg-slate-50 border-t border-slate-200">
-                        <td className="px-5 py-3 text-slate-500 font-semibold text-xs uppercase tracking-wide" colSpan={6}>
+                        <td className="px-5 py-3 text-slate-500 font-semibold text-xs uppercase tracking-wide" colSpan={8}>
                           Total travaux en cours
                         </td>
                         <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(data.wipHT)}</td>

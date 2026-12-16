@@ -266,6 +266,48 @@ export async function fetchArticleGroups(): Promise<BexioArticleGroup[]> {
   return res.json();
 }
 
+/**
+ * Share of an order still open, from position quantities (amount_open / amount).
+ * A partial order already has invoices; this is the part those invoices do not cover.
+ * Returns null when the order has no billable lines.
+ */
+export async function fetchOrderOpenRatio(orderId: number): Promise<number | null> {
+  const [articleRes, customRes] = await Promise.all([
+    bexioFetch(
+      `${BEXIO_BASE_URL}/kb_order/${orderId}/kb_position_article`,
+      { next: { revalidate: 300 } } as RequestInit
+    ),
+    bexioFetch(
+      `${BEXIO_BASE_URL}/kb_order/${orderId}/kb_position_custom`,
+      { next: { revalidate: 300 } } as RequestInit
+    ),
+  ]);
+  if (!articleRes.ok || !customRes.ok) {
+    throw new Error(`Bexio API error: ${articleRes.ok ? customRes.status : articleRes.status}`);
+  }
+  const positions: {
+    amount: string;
+    amount_open: string;
+    position_total: string;
+    is_optional: boolean;
+  }[] = [...(await articleRes.json()), ...(await customRes.json())];
+
+  let base = 0;
+  let open = 0;
+  for (const position of positions) {
+    if (position.is_optional) continue;
+    const amount = parseFloat(position.amount) || 0;
+    const total = parseFloat(position.position_total) || 0;
+    if (amount <= 0 || total === 0) continue;
+    const amountOpen = parseFloat(position.amount_open);
+    const ratio = Number.isFinite(amountOpen) ? Math.min(Math.max(amountOpen / amount, 0), 1) : 1;
+    base += total;
+    open += total * ratio;
+  }
+  if (Math.abs(base) < 0.005) return null;
+  return Math.min(Math.max(open / base, 0), 1);
+}
+
 export async function fetchOrderPositions(orderId: number): Promise<BexioPositionArticle[]> {
   const res = await bexioFetch(
     `${BEXIO_BASE_URL}/kb_order/${orderId}/kb_position_article`,
