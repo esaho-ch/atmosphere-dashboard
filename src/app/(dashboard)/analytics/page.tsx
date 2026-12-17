@@ -1,10 +1,60 @@
-import { fetchOrders, fetchInvoices, fetchContact, fetchOrderOpenRatio, BexioOrder, BexioInvoice } from "@/lib/bexio";
+import { fetchOrders, fetchInvoices, fetchArticles, fetchArticleGroups, fetchContact, fetchOrderPositions, fetchOrderOpenRatio, BexioOrder, BexioInvoice, BexioPositionArticle } from "@/lib/bexio";
+import { ChevronDown } from "lucide-react";
 import PaymentDonut from "@/components/charts/PaymentDonut";
 import ClientGroupsBar from "@/components/charts/ClientGroupsBar";
 import ComparisonBar from "@/components/charts/ComparisonBar";
 
 const CHF = (n: number) =>
   "CHF " + Math.round(n).toLocaleString("fr-CH").replace(/\s/g, "'");
+
+const M2 = (n: number) =>
+  n.toLocaleString("fr-CH", { maximumFractionDigits: 1 }).replace(/\s/g, "'") + " m²";
+
+const NEUTRAL_ARTICLE_CODE = "00.00.00";
+
+function isSquareMeterUnit(unit: string | null | undefined): boolean {
+  const normalized = (unit ?? "").trim().toLowerCase().replace("²", "2").replace(/\s/g, "");
+  return normalized === "m2" || normalized === "qm" || normalized === "sqm";
+}
+
+function lineSquareMeters(pos: BexioPositionArticle & { is_optional?: boolean }, code: string | undefined): number {
+  if (pos.is_optional) return 0;
+  const neutral = (code ?? "").replace(/\s/g, "") === NEUTRAL_ARTICLE_CODE;
+  if (!neutral && !isSquareMeterUnit(pos.unit_name)) return 0;
+  return parseFloat(pos.amount) || 0;
+}
+
+const PRODUCT_FAMILIES: { label: string; pattern: RegExp }[] = [
+  { label: "Carrelage", pattern: /carrel|gr[eè]s|c[eé]ram|fa[iï]ence|porcel|mosa[iï]/i },
+  { label: "Parquet", pattern: /parquet|contrecoll/i },
+  { label: "Vinyle", pattern: /vynil|vinyl|vinyle|\blvt\b|\bpvc\b|lino/i },
+  { label: "Stratifié", pattern: /stratif/i },
+  { label: "Moquette", pattern: /moquette/i },
+];
+
+const GENERIC_GROUP = /^(divers|standard|articles?|produits?|neutre|sans groupe|marchandise|stock)$/i;
+
+function matchFamily(text: string): string | null {
+  for (const family of PRODUCT_FAMILIES) {
+    if (family.pattern.test(text)) return family.label;
+  }
+  return null;
+}
+
+function productType(
+  info: { code: string; name: string; description: string; group: string } | undefined,
+  positionText: string,
+): string {
+  const code = (info?.code ?? "").replace(/\s/g, "");
+  if (code === NEUTRAL_ARTICLE_CODE) {
+    return matchFamily(`${positionText} ${info?.name ?? ""} ${info?.description ?? ""}`) ?? "Neutre";
+  }
+  const fromCatalog = matchFamily(`${info?.group ?? ""} ${info?.name ?? ""} ${info?.description ?? ""} ${positionText}`);
+  if (fromCatalog) return fromCatalog;
+  const group = (info?.group ?? "").trim();
+  if (group && !GENERIC_GROUP.test(group)) return group;
+  return "Autres";
+}
 
 const PCT = (n: number) => (n >= 0 ? "+" : "") + (n * 100).toFixed(1) + "%";
 
@@ -65,7 +115,19 @@ function formatDate(iso: string) {
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 async function buildAnalytics(from: string, to: string) {
-  const [allOrders, allInvoices] = await Promise.all([fetchOrders(), fetchInvoices()]);
+  const [allOrders, allInvoices, articles, articleGroups] = await Promise.all([
+    fetchOrders(),
+    fetchInvoices(),
+    fetchArticles(),
+    fetchArticleGroups(),
+  ]);
+  const groupName = new Map(articleGroups.map((group) => [group.id, group.name]));
+  const articleInfo = new Map(articles.map((article) => [article.id, {
+    code: article.intern_code ?? "",
+    name: article.intern_name ?? "",
+    description: `${article.intern_description ?? ""} ${article.deliverer_description ?? ""}`,
+    group: article.article_group_id != null ? (groupName.get(article.article_group_id) ?? "") : "",
+  }]));
 
   const prevFrom = shiftYear(from, -1);
   const prevTo = shiftYear(to, -1);
@@ -75,19 +137,44 @@ async function buildAnalytics(from: string, to: string) {
   const prevYearOrders = allOrders.filter((o) => isInPeriod(o.is_valid_from, prevFrom, prevTo));
   const prevYearInvoices = allInvoices.filter((i) => isInPeriod(i.is_valid_from, prevFrom, prevTo));
 
-  // Resolve contact names (unique ids, in parallel)
+  // Resolve contact names and square meters together (unique ids, in parallel)
   const contactIds = Array.from(new Set([...orders, ...prevYearOrders].map((o) => o.contact_id)));
   const contactCache = new Map<number, string>();
-  await Promise.all(
-    contactIds.map(async (id) => {
-      try {
-        const c = await fetchContact(id);
-        contactCache.set(id, [c.name_1, c.name_2].filter(Boolean).join(" "));
-      } catch {
-        contactCache.set(id, "Inconnu");
+  const m2ByOrder = new Map<number, number>();
+  const areaByOrder = new Map<number, Record<string, number>>();
+  const seenOrderIds = new Set<number>();
+  const ordersForArea = [...orders, ...prevYearOrders].filter((order) => {
+    if (seenOrderIds.has(order.id)) return false;
+    seenOrderIds.add(order.id);
+    return true;
+  });
+  await Promise.all([
+    Promise.all(
+      contactIds.map(async (id) => {
+        try {
+          const c = await fetchContact(id);
+          contactCache.set(id, [c.name_1, c.name_2].filter(Boolean).join(" "));
+        } catch {
+          contactCache.set(id, "Inconnu");
+        }
+      })
+    ),
+    mapPool(ordersForArea, 8, async (order) => {
+      const positions = await fetchOrderPositions(order.id);
+      const split: Record<string, number> = {};
+      let area = 0;
+      for (const pos of positions) {
+        const info = articleInfo.get(pos.article_id);
+        const m2 = lineSquareMeters(pos, info?.code);
+        if (!m2) continue;
+        const type = productType(info, pos.text ?? "");
+        split[type] = (split[type] ?? 0) + m2;
+        area += m2;
       }
-    })
-  );
+      m2ByOrder.set(order.id, area);
+      areaByOrder.set(order.id, split);
+    }),
+  ]);
 
   const enrichedOrders = orders.map((order) => ({
     ...order,
@@ -111,21 +198,43 @@ async function buildAnalytics(from: string, to: string) {
   const paidHT = statusGroups["Payée"]?.amount ?? 0;
   const unpaidHT = totalInvoicesHT - paidHT;
 
+  const totalM2 = enrichedOrders.reduce((sum, order) => sum + (m2ByOrder.get(order.id) ?? 0), 0);
+  const sumArea = (list: { id: number }[]) => {
+    const out: Record<string, number> = {};
+    for (const order of list) {
+      const split = areaByOrder.get(order.id);
+      if (!split) continue;
+      for (const [type, m2] of Object.entries(split)) out[type] = (out[type] ?? 0) + m2;
+    }
+    return out;
+  };
+  const curTypes = sumArea(orders);
+  const prevTypes = sumArea(prevYearOrders);
+  const productTypes = Array.from(new Set([...Object.keys(curTypes), ...Object.keys(prevTypes)]))
+    .map((name) => ({ name, m2: curTypes[name] ?? 0, prevM2: prevTypes[name] ?? 0 }))
+    .filter((type) => Math.abs(type.m2) >= 0.05 || Math.abs(type.prevM2) >= 0.05)
+    .sort((a, b) => b.m2 - a.m2 || b.prevM2 - a.prevM2)
+    .map((type) => ({ ...type, pct: totalM2 > 0 ? type.m2 / totalM2 : 0 }));
+
   // By client group
-  const clientGroups: Record<string, number> = {};
+  const clientGroups: Record<string, { total: number; m2: number }> = {};
   for (const o of enrichedOrders) {
     const group = classifyClientGroup(o.contact_name);
-    clientGroups[group] = (clientGroups[group] ?? 0) + o.totalHT;
+    const entry = clientGroups[group] ?? { total: 0, m2: 0 };
+    entry.total += o.totalHT;
+    entry.m2 += m2ByOrder.get(o.id) ?? 0;
+    clientGroups[group] = entry;
   }
   const clientGroupsSorted = Object.entries(clientGroups)
-    .sort((a, b) => b[1] - a[1])
-    .map(([name, total]) => ({ name, total, pct: totalOrdersHT > 0 ? total / totalOrdersHT : 0 }));
+    .sort((a, b) => b[1].total - a[1].total)
+    .map(([name, { total, m2 }]) => ({ name, total, m2, pct: totalOrdersHT > 0 ? total / totalOrdersHT : 0 }));
 
   // Best customers (individual contacts)
-  const byContact = new Map<number, { name: string; total: number; count: number }>();
+  const byContact = new Map<number, { name: string; total: number; count: number; m2: number }>();
   for (const o of enrichedOrders) {
-    const entry = byContact.get(o.contact_id) ?? { name: o.contact_name, total: 0, count: 0 };
+    const entry = byContact.get(o.contact_id) ?? { name: o.contact_name, total: 0, count: 0, m2: 0 };
     entry.total += o.totalHT;
+    entry.m2 += m2ByOrder.get(o.id) ?? 0;
     entry.count += 1;
     byContact.set(o.contact_id, entry);
   }
@@ -158,6 +267,7 @@ async function buildAnalytics(from: string, to: string) {
       totalHT: order.totalHT,
       invoicedHT: order.totalHT - remainingHT,
       remainingHT,
+      remainingM2: (m2ByOrder.get(order.id) ?? 0) * openShare,
     }];
   }).sort((a, b) => a.date.localeCompare(b.date) || b.remainingHT - a.remainingHT);
   const wipHT = wipOrders.reduce((s, o) => s + o.remainingHT, 0);
@@ -184,8 +294,19 @@ async function buildAnalytics(from: string, to: string) {
     }
     return out;
   };
+  const groupAreas = (xs: BexioOrder[]) => {
+    const out: Record<string, number> = {};
+    for (const o of xs) {
+      const group = classifyClientGroup(contactCache.get(o.contact_id) ?? "");
+      out[group] = (out[group] ?? 0) + (m2ByOrder.get(o.id) ?? 0);
+    }
+    return out;
+  };
   const prevClientGroups = groupTotals(prevYearOrders);
   const curClientGroups = groupTotals(orders);
+  const prevClientM2 = groupAreas(prevYearOrders);
+  const curClientM2 = groupAreas(orders);
+  const prevM2 = prevYearOrders.reduce((sum, order) => sum + (m2ByOrder.get(order.id) ?? 0), 0);
 
   const allGroups = Array.from(new Set([
     ...Object.keys(prevClientGroups),
@@ -196,6 +317,8 @@ async function buildAnalytics(from: string, to: string) {
     from,
     to,
     totalOrdersHT,
+    totalM2,
+    productTypes,
     totalInvoicesHT,
     orderCount: orders.length,
     invoiceCount: invoices.length,
@@ -223,9 +346,13 @@ async function buildAnalytics(from: string, to: string) {
       curPaid,
       prevUnpaid: prevInvTotal - prevPaid,
       curUnpaid: curInvTotal - curPaid,
+      prevM2,
+      curM2: totalM2,
       allGroups,
       prevClientGroups,
       curClientGroups,
+      prevClientM2,
+      curClientM2,
     },
   };
 }
@@ -336,8 +463,9 @@ export default async function AnalyticsPage({
             {/* 1. Vue d'ensemble */}
             <section>
               <SectionTitle num="1" title={`Vue d'ensemble — ${periodLabel}`} />
-              <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3 mb-3">
+              <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 mb-3">
                 <StatCard label="Total ordres" value={CHF(data.totalOrdersHT)} sub={`${data.orderCount} documents`} />
+                <StatCard label="Surface" value={M2(data.totalM2)} sub="m² commandés, article 00.00.00 inclus" />
                 <StatCard label="Total factures" value={CHF(data.totalInvoicesHT)} sub={`${data.invoiceCount} documents`} />
                 <StatCard label="Travaux en cours" value={CHF(data.wipHT)} sub={`${data.wipCount} commandes, solde non facturé`} accent="amber" />
                 <StatCard label="Montant encaissé" value={CHF(data.paidHT)} sub={`${((data.totalInvoicesHT > 0 ? (data.paidHT / data.totalInvoicesHT) * 100 : 0)).toFixed(1)}% du facturé`} accent="emerald" />
@@ -378,10 +506,66 @@ export default async function AnalyticsPage({
               </div>
             </section>
 
-            {/* 2. Travaux en cours */}
+            {/* 2. Surface par type */}
             <section>
               <SectionTitle
                 num="2"
+                title={`Surface par type de produit — ${periodLabel}`}
+                sub="m² commandés. L'article neutre 00.00.00 est classé d'après le texte de la ligne."
+              />
+              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
+                <table className="w-full text-sm">
+                  <thead className="border-b border-slate-100 text-xs text-slate-400 uppercase tracking-wide">
+                    <tr>
+                      <th className="text-left px-5 py-3 font-semibold">Type</th>
+                      <th className="text-right px-5 py-3 font-semibold">m²</th>
+                      <th className="text-right px-5 py-3 font-semibold w-48">Part</th>
+                      <th className="text-right px-5 py-3 font-semibold">m² {data.comparison.prevLabel}</th>
+                      <th className="text-right px-5 py-3 font-semibold">Évolution</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.productTypes.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="px-5 py-6 text-center text-slate-400">Aucune surface sur cette période</td>
+                      </tr>
+                    )}
+                    {data.productTypes.map((type) => (
+                      <tr key={type.name} className="border-b border-slate-50 last:border-0">
+                        <td className="px-5 py-3 font-medium text-slate-900">{type.name}</td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">{M2(type.m2)}</td>
+                        <td className="px-5 py-3">
+                          <div className="flex items-center justify-end gap-2">
+                            <div className="w-24 bg-slate-100 rounded-full h-1.5 overflow-hidden">
+                              <div className="bg-slate-700 h-1.5 rounded-full" style={{ width: `${Math.max(0, type.pct) * 100}%` }} />
+                            </div>
+                            <span className="text-slate-600 font-semibold tabular-nums w-10 text-right text-xs">{(type.pct * 100).toFixed(1)}%</span>
+                          </div>
+                        </td>
+                        <td className="px-5 py-3 text-right text-slate-500 tabular-nums whitespace-nowrap">{M2(type.prevM2)}</td>
+                        <td className="px-5 py-3 text-right">
+                          {type.prevM2 > 0 ? <DeltaBadge prev={type.prevM2} cur={type.m2} /> : <span className="text-xs text-slate-300">nouveau</span>}
+                        </td>
+                      </tr>
+                    ))}
+                    {data.productTypes.length > 0 && (
+                      <tr className="bg-slate-50 border-t border-slate-200">
+                        <td className="px-5 py-3 text-slate-500 font-semibold text-xs uppercase tracking-wide">Total</td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">{M2(data.totalM2)}</td>
+                        <td className="px-5 py-3 text-right text-slate-500 font-semibold text-xs">100%</td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">{M2(data.comparison.prevM2)}</td>
+                        <td />
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* 3. Travaux en cours */}
+            <section>
+              <SectionTitle
+                num="3"
                 title={`Travaux en cours — ${periodLabel}`}
                 sub="En suspens : aucune facture, montant entier. Partiel : des factures existent déjà ; seul le solde encore ouvert est compté. Une commande partielle facturée à 100 % n'apparaît pas."
               />
@@ -390,7 +574,15 @@ export default async function AnalyticsPage({
                 <StatCard label="Sans facture" value={CHF(data.wipPendingHT)} sub={`${data.wipPendingCount} commandes en suspens`} />
                 <StatCard label="Solde partiel" value={CHF(data.wipPartialHT)} sub={`${data.wipPartialCount} commandes déjà facturées en partie`} />
               </div>
-              <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto shadow-sm">
+              <details className="group bg-white rounded-xl border border-slate-200 shadow-sm">
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-sm text-slate-700 select-none [&::-webkit-details-marker]:hidden">
+                  <span className="font-medium">
+                    Liste des commandes
+                    <span className="ml-2 font-normal text-slate-400">{data.wipCount}</span>
+                  </span>
+                  <ChevronDown className="size-4 text-slate-400 transition-transform group-open:rotate-180" />
+                </summary>
+                <div className="overflow-x-auto border-t border-slate-100">
                 <table className="w-full text-sm">
                   <thead className="border-b border-slate-100 text-xs text-slate-400 uppercase tracking-wide">
                     <tr>
@@ -403,12 +595,13 @@ export default async function AnalyticsPage({
                       <th className="text-right px-5 py-3 font-semibold">Commande HT</th>
                       <th className="text-right px-5 py-3 font-semibold">Déjà facturé</th>
                       <th className="text-right px-5 py-3 font-semibold">Reste à facturer</th>
+                      <th className="text-right px-5 py-3 font-semibold">m² restants</th>
                     </tr>
                   </thead>
                   <tbody>
                     {data.wipOrders.length === 0 && (
                       <tr>
-                        <td colSpan={9} className="px-5 py-6 text-center text-slate-400">
+                        <td colSpan={10} className="px-5 py-6 text-center text-slate-400">
                           Aucun solde non facturé sur cette période
                         </td>
                       </tr>
@@ -424,6 +617,7 @@ export default async function AnalyticsPage({
                         <td className="px-5 py-3 text-right text-slate-500 tabular-nums">{CHF(o.totalHT)}</td>
                         <td className="px-5 py-3 text-right text-slate-500 tabular-nums">{CHF(o.invoicedHT)}</td>
                         <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(o.remainingHT)}</td>
+                        <td className="px-5 py-3 text-right text-slate-700 tabular-nums whitespace-nowrap">{M2(o.remainingM2)}</td>
                       </tr>
                     ))}
                     {data.wipOrders.length > 0 && (
@@ -432,16 +626,20 @@ export default async function AnalyticsPage({
                           Total travaux en cours
                         </td>
                         <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(data.wipHT)}</td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                          {M2(data.wipOrders.reduce((sum, order) => sum + order.remainingM2, 0))}
+                        </td>
                       </tr>
                     )}
                   </tbody>
                 </table>
-              </div>
+                </div>
+              </details>
             </section>
 
             {/* 3. Groupes clients */}
             <section>
-              <SectionTitle num="3" title={`Répartition par groupe client — ${periodLabel}`} />
+              <SectionTitle num="4" title={`Répartition par groupe client — ${periodLabel}`} />
               <div className="grid grid-cols-5 gap-4">
                 <div className="col-span-3 bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
                   <table className="w-full text-sm">
@@ -450,6 +648,7 @@ export default async function AnalyticsPage({
                         <th className="text-left px-5 py-3 font-semibold w-8">#</th>
                         <th className="text-left px-5 py-3 font-semibold">Groupe</th>
                         <th className="text-right px-5 py-3 font-semibold">CA HT</th>
+                        <th className="text-right px-5 py-3 font-semibold">m²</th>
                         <th className="text-right px-5 py-3 font-semibold w-48">Part</th>
                       </tr>
                     </thead>
@@ -459,6 +658,7 @@ export default async function AnalyticsPage({
                           <td className="px-5 py-3 text-slate-300 text-xs font-mono">{i + 1}</td>
                           <td className="px-5 py-3 font-medium text-slate-900">{g.name}</td>
                           <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(g.total)}</td>
+                          <td className="px-5 py-3 text-right text-slate-700 tabular-nums whitespace-nowrap">{M2(g.m2)}</td>
                           <td className="px-5 py-3">
                             <div className="flex items-center justify-end gap-2">
                               <div className="w-24 bg-slate-100 rounded-full h-1.5 overflow-hidden">
@@ -473,6 +673,7 @@ export default async function AnalyticsPage({
                         <td className="px-5 py-3" />
                         <td className="px-5 py-3 text-slate-500 font-semibold text-xs uppercase tracking-wide">Total</td>
                         <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(data.totalOrdersHT)}</td>
+                        <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">{M2(data.totalM2)}</td>
                         <td className="px-5 py-3 text-right text-slate-500 font-semibold text-xs">100%</td>
                       </tr>
                     </tbody>
@@ -489,7 +690,7 @@ export default async function AnalyticsPage({
 
             {/* Meilleurs clients */}
             <section>
-              <SectionTitle num="4" title={`Meilleurs clients — ${periodLabel}`} sub="Classés par chiffre d'affaires (ordres HT)" />
+              <SectionTitle num="5" title={`Meilleurs clients — ${periodLabel}`} sub="Classés par chiffre d'affaires (ordres HT)" />
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
                 <table className="w-full text-sm">
                   <thead className="border-b border-slate-100 text-xs text-slate-400 uppercase tracking-wide">
@@ -498,12 +699,13 @@ export default async function AnalyticsPage({
                       <th className="text-left px-5 py-3 font-semibold">Client</th>
                       <th className="text-right px-5 py-3 font-semibold">Ordres</th>
                       <th className="text-right px-5 py-3 font-semibold">CA HT</th>
+                      <th className="text-right px-5 py-3 font-semibold">m²</th>
                       <th className="text-right px-5 py-3 font-semibold w-48">Part</th>
                     </tr>
                   </thead>
                   <tbody>
                     {data.topClients.length === 0 && (
-                      <tr><td colSpan={5} className="px-5 py-6 text-center text-slate-400">Aucun ordre sur cette période</td></tr>
+                      <tr><td colSpan={6} className="px-5 py-6 text-center text-slate-400">Aucun ordre sur cette période</td></tr>
                     )}
                     {data.topClients.map((c, i) => (
                       <tr key={c.name + i} className="border-b border-slate-50 last:border-0">
@@ -511,6 +713,7 @@ export default async function AnalyticsPage({
                         <td className="px-5 py-3 font-medium text-slate-900">{c.name || "Inconnu"}</td>
                         <td className="px-5 py-3 text-right text-slate-500">{c.count}</td>
                         <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(c.total)}</td>
+                        <td className="px-5 py-3 text-right text-slate-700 tabular-nums whitespace-nowrap">{M2(c.m2)}</td>
                         <td className="px-5 py-3 text-right text-slate-600 font-semibold tabular-nums text-xs">{(c.pct * 100).toFixed(1)}%</td>
                       </tr>
                     ))}
@@ -519,10 +722,10 @@ export default async function AnalyticsPage({
               </div>
             </section>
 
-            {/* 5. Comparaison */}
+            {/* 6. Comparaison */}
             <section>
               <SectionTitle
-                num="5"
+                num="6"
                 title={`Comparaison : ${data.comparison.prevLabel} vs ${data.comparison.curLabel}`}
                 sub="Même période, un an plus tôt"
               />
@@ -539,15 +742,16 @@ export default async function AnalyticsPage({
                     </thead>
                     <tbody>
                       {[
-                        { label: "Total ordres (HT)", prev: data.comparison.prevOrdTotal, cur: data.comparison.curOrdTotal },
-                        { label: "Total factures (HT)", prev: data.comparison.prevInvTotal, cur: data.comparison.curInvTotal },
-                        { label: "Montant encaissé (HT)", prev: data.comparison.prevPaid, cur: data.comparison.curPaid },
-                        { label: "Solde non encaissé", prev: data.comparison.prevUnpaid, cur: data.comparison.curUnpaid },
-                      ].map(({ label, prev, cur }) => (
+                        { label: "Total ordres (HT)", prev: data.comparison.prevOrdTotal, cur: data.comparison.curOrdTotal, m2: false },
+                        { label: "Surface commandée", prev: data.comparison.prevM2, cur: data.comparison.curM2, m2: true },
+                        { label: "Total factures (HT)", prev: data.comparison.prevInvTotal, cur: data.comparison.curInvTotal, m2: false },
+                        { label: "Montant encaissé (HT)", prev: data.comparison.prevPaid, cur: data.comparison.curPaid, m2: false },
+                        { label: "Solde non encaissé", prev: data.comparison.prevUnpaid, cur: data.comparison.curUnpaid, m2: false },
+                      ].map(({ label, prev, cur, m2 }) => (
                         <tr key={label} className="border-b border-slate-50 last:border-0">
                           <td className="px-5 py-3 text-slate-700">{label}</td>
-                          <td className="px-5 py-3 text-right text-slate-500 tabular-nums">{CHF(prev)}</td>
-                          <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{CHF(cur)}</td>
+                          <td className="px-5 py-3 text-right text-slate-500 tabular-nums">{m2 ? M2(prev) : CHF(prev)}</td>
+                          <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums">{m2 ? M2(cur) : CHF(cur)}</td>
                           <td className="px-5 py-3 text-right">
                             {prev > 0 ? <DeltaBadge prev={prev} cur={cur} /> : <span className="text-xs text-slate-300">-</span>}
                           </td>
@@ -586,12 +790,16 @@ export default async function AnalyticsPage({
                       <th className="text-right px-5 py-3 font-semibold">{data.comparison.prevLabel}</th>
                       <th className="text-right px-5 py-3 font-semibold">{data.comparison.curLabel}</th>
                       <th className="text-right px-5 py-3 font-semibold">Évolution</th>
+                      <th className="text-right px-5 py-3 font-semibold">m² {data.comparison.prevLabel}</th>
+                      <th className="text-right px-5 py-3 font-semibold">m² {data.comparison.curLabel}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {data.comparison.allGroups.map((group) => {
                       const prev = data!.comparison.prevClientGroups[group] ?? 0;
                       const cur = data!.comparison.curClientGroups[group] ?? 0;
+                      const prevArea = data!.comparison.prevClientM2[group] ?? 0;
+                      const curArea = data!.comparison.curClientM2[group] ?? 0;
                       return (
                         <tr key={group} className="border-b border-slate-50 last:border-0">
                           <td className="px-5 py-3 font-medium text-slate-900">{group}</td>
@@ -600,6 +808,8 @@ export default async function AnalyticsPage({
                           <td className="px-5 py-3 text-right">
                             {prev > 0 ? <DeltaBadge prev={prev} cur={cur} /> : <span className="text-xs text-slate-300">nouveau</span>}
                           </td>
+                          <td className="px-5 py-3 text-right text-slate-500 tabular-nums whitespace-nowrap">{M2(prevArea)}</td>
+                          <td className="px-5 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">{M2(curArea)}</td>
                         </tr>
                       );
                     })}

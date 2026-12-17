@@ -54,6 +54,7 @@ export interface BexioArticle {
   intern_name: string;
   intern_code: string;
   intern_description?: string | null;
+  article_group_id?: number | null;
   contact_id?: number | null;
   deliverer_code?: string | null;
   deliverer_name?: string | null;
@@ -313,7 +314,7 @@ export async function fetchOrderPositions(orderId: number): Promise<BexioPositio
     `${BEXIO_BASE_URL}/kb_order/${orderId}/kb_position_article`,
     { next: { revalidate: 300 } } as RequestInit
   );
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error(`Bexio API error: ${res.status}`);
   return res.json();
 }
 

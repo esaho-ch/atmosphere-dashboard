@@ -6,6 +6,7 @@ const STEPS = [
   "Chargement des ordres Bexio…",
   "Chargement des factures…",
   "Calcul des statuts de paiement…",
+  "Calcul des m²…",
   "Répartition par groupe client…",
   "Comparaison année précédente…",
   "Finalisation des graphiques…",
