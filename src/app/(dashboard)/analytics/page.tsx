@@ -89,6 +89,11 @@ function classifyClientGroup(contactName: string): string {
 
 // En suspens (5) : aucune facture. Partiel (15) : des factures existent, sans couvrir forcément 100 % de la commande.
 // Terminé (6) et Annulé (21) ne sont pas des travaux en cours.
+// Le chiffre d'affaires ne retient que les commandes en suspens, partielles ou terminées.
+const COUNTED_ORDER_STATUSES = new Set([5, 6, 15]);
+// Factures : 7 brouillon, 19 annulée. Les autres statuts (en suspens, payée, partielle, impayée) sont comptés.
+const EXCLUDED_INVOICE_STATUSES = new Set([7, 19]);
+
 function orderStatusLabel(statusId: number): string {
   if (statusId === 5) return "En suspens";
   if (statusId === 15) return "Partiel";
@@ -132,10 +137,10 @@ async function buildAnalytics(from: string, to: string) {
   const prevFrom = shiftYear(from, -1);
   const prevTo = shiftYear(to, -1);
 
-  const orders = allOrders.filter((o) => isInPeriod(o.is_valid_from, from, to));
-  const invoices = allInvoices.filter((i) => isInPeriod(i.is_valid_from, from, to));
-  const prevYearOrders = allOrders.filter((o) => isInPeriod(o.is_valid_from, prevFrom, prevTo));
-  const prevYearInvoices = allInvoices.filter((i) => isInPeriod(i.is_valid_from, prevFrom, prevTo));
+  const orders = allOrders.filter((o) => isInPeriod(o.is_valid_from, from, to) && COUNTED_ORDER_STATUSES.has(o.kb_item_status_id));
+  const invoices = allInvoices.filter((i) => isInPeriod(i.is_valid_from, from, to) && !EXCLUDED_INVOICE_STATUSES.has(i.kb_item_status_id));
+  const prevYearOrders = allOrders.filter((o) => isInPeriod(o.is_valid_from, prevFrom, prevTo) && COUNTED_ORDER_STATUSES.has(o.kb_item_status_id));
+  const prevYearInvoices = allInvoices.filter((i) => isInPeriod(i.is_valid_from, prevFrom, prevTo) && !EXCLUDED_INVOICE_STATUSES.has(i.kb_item_status_id));
 
   // Resolve contact names and square meters together (unique ids, in parallel)
   const contactIds = Array.from(new Set([...orders, ...prevYearOrders].map((o) => o.contact_id)));
@@ -462,11 +467,15 @@ export default async function AnalyticsPage({
           <>
             {/* 1. Vue d'ensemble */}
             <section>
-              <SectionTitle num="1" title={`Vue d'ensemble — ${periodLabel}`} />
+              <SectionTitle
+                num="1"
+                title={`Vue d'ensemble — ${periodLabel}`}
+                sub="Chiffre d'affaires : commandes HT, hors annulées. Factures HT, hors brouillons et annulées."
+              />
               <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 mb-3">
-                <StatCard label="Total ordres" value={CHF(data.totalOrdersHT)} sub={`${data.orderCount} documents`} />
+                <StatCard label="Total ordres" value={CHF(data.totalOrdersHT)} sub={`${data.orderCount} documents, hors annulées`} />
                 <StatCard label="Surface" value={M2(data.totalM2)} sub="m² commandés, article 00.00.00 inclus" />
-                <StatCard label="Total factures" value={CHF(data.totalInvoicesHT)} sub={`${data.invoiceCount} documents`} />
+                <StatCard label="Total factures" value={CHF(data.totalInvoicesHT)} sub={`${data.invoiceCount} documents, hors brouillons et annulées`} />
                 <StatCard label="Travaux en cours" value={CHF(data.wipHT)} sub={`${data.wipCount} commandes, solde non facturé`} accent="amber" />
                 <StatCard label="Montant encaissé" value={CHF(data.paidHT)} sub={`${((data.totalInvoicesHT > 0 ? (data.paidHT / data.totalInvoicesHT) * 100 : 0)).toFixed(1)}% du facturé`} accent="emerald" />
                 <StatCard label="Solde non encaissé" value={CHF(data.unpaidHT)} sub="En suspens + partiel" accent={data.unpaidHT > 50000 ? "red" : "slate"} />
@@ -639,7 +648,7 @@ export default async function AnalyticsPage({
 
             {/* 3. Groupes clients */}
             <section>
-              <SectionTitle num="4" title={`Répartition par groupe client — ${periodLabel}`} />
+              <SectionTitle num="4" title={`Répartition par groupe client — ${periodLabel}`} sub="CA HT des commandes En suspens, Partielles et Terminées, hors annulées." />
               <div className="grid grid-cols-5 gap-4">
                 <div className="col-span-3 bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
                   <table className="w-full text-sm">
@@ -690,7 +699,7 @@ export default async function AnalyticsPage({
 
             {/* Meilleurs clients */}
             <section>
-              <SectionTitle num="5" title={`Meilleurs clients — ${periodLabel}`} sub="Classés par chiffre d'affaires (ordres HT)" />
+              <SectionTitle num="5" title={`Meilleurs clients — ${periodLabel}`} sub="Classés par chiffre d'affaires HT, hors commandes annulées." />
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden shadow-sm">
                 <table className="w-full text-sm">
                   <thead className="border-b border-slate-100 text-xs text-slate-400 uppercase tracking-wide">
